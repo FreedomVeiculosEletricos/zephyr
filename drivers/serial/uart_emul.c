@@ -39,6 +39,15 @@ struct uart_emul_data {
 	struct uart_config cfg;
 	int errors;
 
+	/* The baud rate is cfg.baudrate */
+	uint32_t rts;
+	uint32_t dtr;
+	uint32_t dcd;
+	uint32_t dsr;
+	struct k_spinlock line_lock;
+	uart_emul_callback_line_ctrl_t line_ctrl_cb;
+	void *line_ctrl_cb_udata;
+
 	struct ring_buf *rx_rb;
 	struct k_spinlock rx_lock;
 
@@ -179,6 +188,57 @@ static int uart_emul_err_check(const struct device *dev)
 	drv_data->errors = 0;
 	return errors;
 }
+
+static uint32_t *uart_emul_line(struct uart_emul_data *drv_data, uint32_t ctrl)
+{
+	switch (ctrl) {
+	case UART_LINE_CTRL_BAUD_RATE:
+		return &drv_data->cfg.baudrate;
+	case UART_LINE_CTRL_RTS:
+		return &drv_data->rts;
+	case UART_LINE_CTRL_DTR:
+		return &drv_data->dtr;
+	case UART_LINE_CTRL_DCD:
+		return &drv_data->dcd;
+	case UART_LINE_CTRL_DSR:
+		return &drv_data->dsr;
+	default:
+		return NULL;
+	}
+}
+
+#ifdef CONFIG_UART_LINE_CTRL
+static int uart_emul_line_ctrl_set(const struct device *dev, uint32_t ctrl, uint32_t val)
+{
+	struct uart_emul_data *drv_data = dev->data;
+	uint32_t *line = uart_emul_line(drv_data, ctrl);
+	uart_emul_callback_line_ctrl_t cb = NULL;
+	void *user_data = NULL;
+
+	if (line == NULL) {
+		return -ENOTSUP;
+	}
+
+	K_SPINLOCK(&drv_data->line_lock) {
+		if (*line != val) {
+			*line = val;
+			cb = drv_data->line_ctrl_cb;
+			user_data = drv_data->line_ctrl_cb_udata;
+		}
+	}
+
+	if (cb != NULL) {
+		cb(dev, ctrl, val, user_data);
+	}
+
+	return 0;
+}
+
+static int uart_emul_line_ctrl_get(const struct device *dev, uint32_t ctrl, uint32_t *val)
+{
+	return uart_emul_get_line_ctrl(dev, ctrl, val);
+}
+#endif /* CONFIG_UART_LINE_CTRL */
 
 #ifdef CONFIG_UART_USE_RUNTIME_CONFIGURE
 static int uart_emul_configure(const struct device *dev, const struct uart_config *cfg)
@@ -878,6 +938,10 @@ static DEVICE_API(uart, uart_emul_api) = {
 	.configure = uart_emul_configure,
 #endif /* CONFIG_UART_USE_RUNTIME_CONFIGURE */
 	.err_check = uart_emul_err_check,
+#ifdef CONFIG_UART_LINE_CTRL
+	.line_ctrl_set = uart_emul_line_ctrl_set,
+	.line_ctrl_get = uart_emul_line_ctrl_get,
+#endif /* CONFIG_UART_LINE_CTRL */
 #ifdef CONFIG_UART_INTERRUPT_DRIVEN
 	.fifo_fill = uart_emul_fifo_fill,
 	.fifo_read = uart_emul_fifo_read,
@@ -986,6 +1050,49 @@ void uart_emul_set_errors(const struct device *dev, int errors)
 	struct uart_emul_data *drv_data = dev->data;
 
 	drv_data->errors |= errors;
+}
+
+void uart_emul_callback_line_ctrl_set(const struct device *dev, uart_emul_callback_line_ctrl_t cb,
+				      void *user_data)
+{
+	struct uart_emul_data *drv_data = dev->data;
+
+	K_SPINLOCK(&drv_data->line_lock) {
+		drv_data->line_ctrl_cb = cb;
+		drv_data->line_ctrl_cb_udata = user_data;
+	}
+}
+
+int uart_emul_get_line_ctrl(const struct device *dev, uint32_t ctrl, uint32_t *val)
+{
+	struct uart_emul_data *drv_data = dev->data;
+	uint32_t *line = uart_emul_line(drv_data, ctrl);
+
+	if (line == NULL) {
+		return -ENOTSUP;
+	}
+
+	K_SPINLOCK(&drv_data->line_lock) {
+		*val = *line;
+	}
+
+	return 0;
+}
+
+int uart_emul_set_line_ctrl(const struct device *dev, uint32_t ctrl, uint32_t val)
+{
+	struct uart_emul_data *drv_data = dev->data;
+	uint32_t *line = uart_emul_line(drv_data, ctrl);
+
+	if (line == NULL) {
+		return -ENOTSUP;
+	}
+
+	K_SPINLOCK(&drv_data->line_lock) {
+		*line = val;
+	}
+
+	return 0;
 }
 
 void uart_emul_set_release_buffer_on_timeout(const struct device *dev, bool release_on_timeout)
